@@ -3,6 +3,8 @@
  * No DB access here — pass in pre-fetched trade snapshots.
  */
 
+import { classifyMarket, type MarketType } from './market-classifier';
+
 export interface TradeSnapshot {
   noiseAtEntry: number;
   effectiveMode: string; // "SNIPER" | "BALANCED" | "AGGRESSIVE"
@@ -10,6 +12,8 @@ export interface TradeSnapshot {
   status: string;        // "WIN" | "LOSS"
   pnl: number | null;
   symbol: string;
+  durationTarget?: number;
+  durationUnit?: string;
 }
 
 export interface ErGateThresholds {
@@ -21,9 +25,17 @@ export interface ErGateThresholds {
   aggressivePutErMin: number;
 }
 
+export type MarketProfileMap = Partial<Record<MarketType, ErGateThresholds>>;
+
 export interface SymbolDirectionKey {
   symbol: string;
   direction: "CALL" | "PUT";
+}
+
+export interface ExpiryFilterSpec {
+  symbol: string;
+  direction: "CALL" | "PUT";
+  recommendedExpiry: string; // e.g. "5t", "30s", "1m"
 }
 
 export interface BacktestStats {
@@ -60,11 +72,8 @@ function computeStats(trades: TradeSnapshot[]): BacktestStats {
   };
 }
 
-/** Map a trade to the proposed ER gate minimum for its mode/direction. */
-function proposedGateFor(
-  trade: TradeSnapshot,
-  thresholds: ErGateThresholds,
-): number {
+/** Map a trade to the ER gate minimum for its mode/direction from a given threshold set. */
+function gateFor(trade: TradeSnapshot, thresholds: ErGateThresholds): number {
   const mode = trade.effectiveMode?.toUpperCase();
   const dir  = trade.direction?.toUpperCase();
   if (mode === "SNIPER"     && dir === "CALL") return thresholds.sniperCallErMin;
@@ -73,46 +82,41 @@ function proposedGateFor(
   if (mode === "BALANCED"   && dir === "PUT")  return thresholds.balancedPutErMin;
   if (mode === "AGGRESSIVE" && dir === "CALL") return thresholds.aggressiveCallErMin;
   if (mode === "AGGRESSIVE" && dir === "PUT")  return thresholds.aggressivePutErMin;
-  return 0; // unknown → always passes
+  return 0;
+}
+
+function formatExpiryLocal(target: number, unit: string): string {
+  if (unit === 't') return `${target}t`;
+  if (unit === 's') {
+    if (target < 60) return `${target}s`;
+    const mins = Math.floor(target / 60);
+    const secs = target % 60;
+    return secs === 0 ? `${mins}m` : `${mins}m${secs}s`;
+  }
+  if (unit === 'm') return `${target}m`;
+  return `${target}${unit}`;
 }
 
 // ─── ER-gate backtest ────────────────────────────────────────────────────────
 
-/**
- * Simulate the effect of changing ER gate thresholds.
- *
- * "Current" pool = all resolved trades in the window (they already passed
- * the live gate).  "Proposed" pool = trades whose noiseAtEntry would also
- * satisfy the NEW gate.
- *
- * When the proposed gate is LOOSER, no new historical trades are available
- * to fill the extra room, so `proposed === current` and we set looseningNote.
- */
 export function runErGateBacktest(
   trades: TradeSnapshot[],
   proposed: ErGateThresholds,
 ): BacktestResult {
   const resolved = trades.filter(t => t.status === "WIN" || t.status === "LOSS");
 
-  // Check whether every threshold is looser-or-equal (looseningNote heuristic).
-  // We only know whether individual trades would be filtered, so we compute
-  // per-trade and let the aggregate speak.
   let tightenedCount = 0;
-  let loosenedCount  = 0;
 
   const proposedTrades = resolved.filter(trade => {
-    const gate = proposedGateFor(trade, proposed);
+    const gate = gateFor(trade, proposed);
     const passes = trade.noiseAtEntry >= gate;
     if (!passes) tightenedCount++;
-    // (Trades admitted by a looser gate can't appear — they weren't logged.)
     return passes;
   });
 
-  // If proposed is strictly looser for all modes/dirs, note the limitation.
-  // Heuristic: no trade was filtered out → likely a loosening or no-change.
-  const looseningNote = tightenedCount === 0 && loosenedCount === 0;
+  const looseningNote = tightenedCount === 0;
 
-  const current  = computeStats(resolved);
+  const current      = computeStats(resolved);
   const proposedStats = computeStats(proposedTrades);
 
   const winRateDelta =
@@ -133,15 +137,6 @@ export function runErGateBacktest(
 
 // ─── Symbol-disable backtest ─────────────────────────────────────────────────
 
-/**
- * Simulate the effect of disabling specific symbol+direction pairs.
- *
- * "Current" pool = all resolved trades.
- * "Proposed" pool = current minus the disabled symbol/direction trades.
- *
- * ENABLE proposals cannot be backtested (the trades were never logged);
- * they are excluded from the simulation and noted separately.
- */
 export function runSymbolDisableBacktest(
   trades: TradeSnapshot[],
   disables: SymbolDirectionKey[],
@@ -169,6 +164,90 @@ export function runSymbolDisableBacktest(
     current,
     proposed:       proposedStats,
     winRateDelta,
+    pnlDelta:       proposedStats.totalPnl - current.totalPnl,
+    tradesAffected: current.tradeCount - proposedStats.tradeCount,
+    looseningNote:  false,
+  };
+}
+
+// ─── Market-profile backtest ─────────────────────────────────────────────────
+
+/**
+ * Simulate the effect of changing per-market-type ER gate thresholds.
+ * Each trade is classified by its symbol's market type and the corresponding
+ * proposed thresholds are applied.
+ */
+export function runMarketProfileBacktest(
+  trades: TradeSnapshot[],
+  proposedProfiles: MarketProfileMap,
+): BacktestResult {
+  const resolved = trades.filter(t => t.status === "WIN" || t.status === "LOSS");
+
+  let tightenedCount = 0;
+
+  const proposedTrades = resolved.filter(trade => {
+    const mt = classifyMarket(trade.symbol);
+    const proposed = proposedProfiles[mt];
+    if (!proposed) return true; // no proposal for this market type → keep
+    const passes = trade.noiseAtEntry >= gateFor(trade, proposed);
+    if (!passes) tightenedCount++;
+    return passes;
+  });
+
+  const current       = computeStats(resolved);
+  const proposedStats = computeStats(proposedTrades);
+
+  return {
+    windowSize:     resolved.length,
+    current,
+    proposed:       proposedStats,
+    winRateDelta:
+      current.winRate != null && proposedStats.winRate != null
+        ? proposedStats.winRate - current.winRate : null,
+    pnlDelta:       proposedStats.totalPnl - current.totalPnl,
+    tradesAffected: current.tradeCount - proposedStats.tradeCount,
+    looseningNote:  tightenedCount === 0,
+  };
+}
+
+// ─── Expiry-filter backtest ──────────────────────────────────────────────────
+
+/**
+ * Simulate focusing only on the AI-recommended optimal expiry per symbol+direction.
+ * "Current" = all resolved trades.
+ * "Proposed" = only trades whose actual expiry matches the recommended one for
+ *               that symbol+direction (all others are treated as skipped).
+ */
+export function runExpiryFilterBacktest(
+  trades: TradeSnapshot[],
+  filters: ExpiryFilterSpec[],
+): BacktestResult {
+  const resolved = trades.filter(t => t.status === "WIN" || t.status === "LOSS");
+
+  const filterMap = new Map<string, string>(
+    filters.map(f => [`${f.symbol}:${f.direction.toUpperCase()}`, f.recommendedExpiry])
+  );
+
+  const proposedTrades = resolved.filter(t => {
+    const key = `${t.symbol}:${(t.direction ?? "").toUpperCase()}`;
+    const rec = filterMap.get(key);
+    if (!rec) return true; // no recommendation → keep as-is
+    const target = t.durationTarget ?? 0;
+    const unit   = t.durationUnit   ?? "t";
+    const actualExpiry = formatExpiryLocal(target, unit);
+    return actualExpiry === rec;
+  });
+
+  const current       = computeStats(resolved);
+  const proposedStats = computeStats(proposedTrades);
+
+  return {
+    windowSize:     resolved.length,
+    current,
+    proposed:       proposedStats,
+    winRateDelta:
+      current.winRate != null && proposedStats.winRate != null
+        ? proposedStats.winRate - current.winRate : null,
     pnlDelta:       proposedStats.totalPnl - current.totalPnl,
     tradesAffected: current.tradeCount - proposedStats.tradeCount,
     looseningNote:  false,

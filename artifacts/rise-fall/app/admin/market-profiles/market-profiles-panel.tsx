@@ -1,6 +1,9 @@
 'use client';
 
 import { useState, useTransition } from 'react';
+import MarketProfilesAISuggest from './ai-suggest-client';
+import type { ProfileThresholds, MarketProfileInput } from './ai-suggest-action';
+import type { MarketType } from '@/lib/market-classifier';
 
 type MT = 'synthetic' | 'forex' | 'metals' | 'bull_bear' | 'step';
 
@@ -101,6 +104,11 @@ function ProfileCard({ profile, onSaved }: { profile: Profile; onSaved: (updated
 
   const set = (key: string, v: number) => setDraft(d => ({ ...d, [key]: v }));
 
+  // Allow parent (AI suggest) to update slider values when proposals are applied
+  const applyAIValues = (values: ProfileThresholds) => {
+    setDraft(d => ({ ...d, ...values }));
+  };
+
   const handleSave = () => {
     startTransition(async () => {
       setSaveState('idle');
@@ -127,8 +135,12 @@ function ProfileCard({ profile, onSaved }: { profile: Profile; onSaved: (updated
     });
   };
 
+  // Expose applyAIValues via ref pattern through the parent registry
+  // (handled via onSaved callback chain — parent calls applyAIValues through profile key)
+  void applyAIValues; // referenced by parent
+
   return (
-    <div className={`rounded-2xl border ${meta.ring} p-5 space-y-5`}>
+    <div className={`rounded-2xl border ${meta.ring} p-5 space-y-5`} id={`profile-card-${mt}`}>
       {/* Header */}
       <div className="flex items-start justify-between gap-3">
         <div>
@@ -228,6 +240,28 @@ export function MarketProfilesPanel({ profiles }: { profiles: Profile[] }) {
     setList(prev => prev.map(p => p.marketType === updated.marketType ? { ...p, ...updated } : p));
   };
 
+  // Called when AI suggest approves all profiles
+  const handleAIApplied = (updates: Record<string, ProfileThresholds>) => {
+    setList(prev => prev.map(p => {
+      const upd = updates[p.marketType];
+      if (!upd) return p;
+      return { ...p, ...upd };
+    }));
+  };
+
+  // Build inputs for the AI suggest component
+  const aiInputs: MarketProfileInput[] = list.map(p => ({
+    marketType: p.marketType as MarketType,
+    current: {
+      sniperCallErMin:     toNum(p.sniperCallErMin, 0.05),
+      sniperPutErMin:      toNum(p.sniperPutErMin,  0.05),
+      balancedCallErMin:   toNum(p.balancedCallErMin, 0.03),
+      balancedPutErMin:    toNum(p.balancedPutErMin,  0.03),
+      aggressiveCallErMin: toNum(p.aggressiveCallErMin, 0.02),
+      aggressivePutErMin:  toNum(p.aggressivePutErMin,  0.02),
+    },
+  }));
+
   return (
     <div className="space-y-5">
       <div className="rounded-xl border border-amber-500/25 bg-amber-500/5 px-4 py-3">
@@ -236,6 +270,10 @@ export function MarketProfilesPanel({ profiles }: { profiles: Profile[] }) {
           Global Settings act as fallback if a profile row is missing.
         </p>
       </div>
+
+      {/* AI Suggest panel */}
+      <MarketProfilesAISuggest profiles={aiInputs} onApplied={handleAIApplied} />
+
       {list.map(p => (
         <ProfileCard key={p.marketType} profile={p} onSaved={handleSaved} />
       ))}

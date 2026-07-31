@@ -1,0 +1,2 @@
+- [Rise Fall import](rise-fall-import.md) — Key facts about the PulseEdge Rise Fall Next.js app (auth, DB, AI, SmartCharts quirks).
+- [AI suggest pattern](ai-suggest-pattern.md) — How the "AI proposes → admin backtests → admin approves" pattern is implemented across all admin pages.

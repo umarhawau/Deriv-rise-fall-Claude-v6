@@ -2,6 +2,7 @@
 
 import { useState } from 'react';
 import { getSymbolDisplayName } from '@/lib/active-symbols-display-names';
+import ExpiryAISuggest from './ai-suggest-client';
 
 export interface ExpiryRow {
   symbol: string;
@@ -64,6 +65,9 @@ export function ExpiryClient({ bestExpiries, opportunities, minSample }: Props) 
 
   return (
     <div className="space-y-8">
+
+      {/* ── AI Suggest ── */}
+      <ExpiryAISuggest bestExpiries={bestExpiries} minSample={minSample} />
 
       {/* ── Best Opportunities ── */}
       <section>
